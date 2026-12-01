@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@0d0478a87a2e15eb77c969d29113bbacaeb0d211
+# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
 # source: .github/workflows/common-release-finalize.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Moved from algoshred/dev .github/workflows/common-release-finalize.yml (BOFF-10675, plan section 8).
 # Behaviour is unchanged; the dev copy stays for its existing callers. Added:
@@ -31,7 +31,7 @@ on:
         description: "Runner label."
         required: false
         type: string
-        default: "ubuntu-latest"
+        default: ""
       timeout-minutes:
         description: "Job timeout in minutes."
         required: false
@@ -80,7 +80,7 @@ permissions: {}
 jobs:
   finalize:
     name: Verify landing, tag, release
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: write
