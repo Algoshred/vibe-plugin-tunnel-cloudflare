@@ -1,0 +1,10 @@
+# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# source: actions/common/setup-trivy/action.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
+name: setup-trivy
+description: Install the pinned official Trivy binary after checking its release archive hash and executable version.
+runs:
+  using: composite
+  steps:
+    - name: Install checksum-verified Trivy
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/install.sh"

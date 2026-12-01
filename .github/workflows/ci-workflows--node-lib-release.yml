@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@0d0478a87a2e15eb77c969d29113bbacaeb0d211
+# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
 # source: .github/workflows/node-lib-release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Moved from algoshred/dev .github/workflows/node-lib-release.yml (BOFF-10675, plan section 8).
 # Behaviour is unchanged; the dev copy stays for its existing callers. Added:
@@ -24,9 +24,38 @@
 # package.json, then a pack check (name, not private, every `bin` target and the
 # `main`/`types` entry are in the tarball).
 #
+# Two jobs (BOFF-17508):
+#   build   (self-hosted, vars.LINUX_TRUSTED_RUNNER): every gate above, the
+#           plugin signature (PLUGIN_SIGNING_KEY stays on the self-hosted
+#           runner), `npm pack`, and an upload of the signed tarball
+#           (retention 1 day). Holds no npm write credential.
+#   publish (GitHub-hosted ubuntu-latest, 5 min, the only job with
+#           `id-token: write`): download the tarball and run one
+#           `npm publish <tarball>`. npm trusted publishing (OIDC) only works
+#           on GitHub-hosted runners. No checkout, no Bun, no install, no
+#           repository code.
+# The landing check is common-release-finalize.yml's (self-hosted), as before.
+#
+# auth-mode (BOFF-17508):
+#   oidc (default): npm trusted publishing. No token reaches the publish job, so
+#     a missing trusted publisher fails loudly. Register the CALLER workflow
+#     file (not this one) for each package:
+#       npm trust github <pkg> --file release.yml --repo Algoshred/<repo> --allow-publish --yes
+#     and keep package.json "repository" at
+#     git+https://github.com/Algoshred/<repo>.git (npm compares it with the
+#     repository in the OIDC token). A package that was never published needs
+#     its first publish by hand before a trusted publisher can be added.
+#   token: the NPM_TOKEN secret (for example the public vibe-plugin-* repos and
+#     their NPMJS_VIBECONTROLS_TOKEN), in the same hosted job.
+#
 # Provenance: `npm publish --provenance` is only accepted for PUBLIC source
-# repositories; npm rejects it for private ones. Every algoshred repo is private
-# today, so callers leave `provenance` false until the repo is made public.
+# repositories; npm rejects it for private ones. The `provenance` input applies
+# to auth-mode token only. Under oidc it is ignored (with a warning): npm
+# generates provenance by itself for a public repository and skips it for a
+# private one, and passing --provenance from a private repository fails.
+#
+# Caller permissions: the calling job grants `contents: read` and
+# `id-token: write` (both modes: the publish job always requests it).
 #
 # Access: algoshred/ci-workflows is private. Its Actions access level must be
 # "organization" (Settings -> Actions -> Access) for other org repos to call this.
@@ -37,12 +66,12 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: "Runner label."
+        description: "Runner label for the self-hosted build job. The publish job always runs on ubuntu-latest."
         required: false
         type: string
-        default: "ubuntu-latest"
+        default: ""
       timeout-minutes:
-        description: "Job timeout in minutes."
+        description: "Build job timeout in minutes."
         required: false
         type: number
         default: 20
@@ -85,7 +114,7 @@ on:
         type: string
         default: "latest"
       provenance:
-        description: "Publish with --provenance. Public source repositories only."
+        description: "Publish with --provenance (auth-mode token only; ignored under oidc). Public source repositories only."
         required: false
         type: boolean
         default: false
@@ -99,14 +128,30 @@ on:
         required: false
         type: boolean
         default: false
+      auth-mode:
+        description: "'oidc' (npm trusted publishing, the default) or 'token' (the NPM_TOKEN secret)."
+        required: false
+        type: string
+        default: "oidc"
+      signing-key-id:
+        description: "Id of the VibeControls plugin signing key (BOFF-16561). When set, the built package is signed with the PLUGIN_SIGNING_KEY secret and the packed tarball is verified before publishing. Empty = do not sign."
+        required: false
+        type: string
+        default: ""
     secrets:
       NPM_TOKEN:
-        description: "npm automation token with publish rights on the package scope. Required unless dry-run."
+        description: "npm token with publish rights on the package scope. Only for auth-mode token; also the install fallback."
+        required: false
+      NPM_READ_TOKEN:
+        description: "Read token for private dependencies. Falls back to NPM_TOKEN."
+        required: false
+      PLUGIN_SIGNING_KEY:
+        description: "Ed25519 private key (PKCS#8 PEM) that signs a VibeControls plugin. Required when signing-key-id is set."
         required: false
     outputs:
       version:
         description: "The CalVer version that was (or, in a dry run, would have been) published."
-        value: ${{ jobs.publish.outputs.version }}
+        value: ${{ jobs.build.outputs.version }}
       package-name:
         description: "The published package name."
         value: ${{ inputs.package-name }}
@@ -114,21 +159,29 @@ on:
 permissions: {}
 
 jobs:
-  publish:
-    name: Publish to npm
-    runs-on: ${{ inputs.runs-on }}
+  build:
+    name: Build, sign and pack
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    # id-token is only used when `provenance` is true. A called workflow cannot
-    # request a permission conditionally, so the caller always grants it.
     permissions:
       contents: read
-      id-token: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      integrity: ${{ steps.tarball.outputs.integrity }}
+      artifact: ${{ steps.tarball.outputs.artifact }}
     defaults:
       run:
         shell: bash
     steps:
+      - name: Check the auth mode
+        env:
+          AUTH_MODE: ${{ inputs.auth-mode }}
+        run: |
+          case "$AUTH_MODE" in
+            oidc | token) echo "npm auth mode: ${AUTH_MODE}" ;;
+            *) echo "::error::auth-mode must be 'oidc' or 'token', not '${AUTH_MODE}'"; exit 1 ;;
+          esac
+
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -256,7 +309,7 @@ jobs:
         env:
           # Bun authenticates to the default registry with NPM_CONFIG_TOKEN, for
           # private @burdenoff dependencies. Empty is fine for public ones.
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_READ_TOKEN || secrets.NPM_TOKEN }}
         working-directory: ${{ inputs.working-directory }}
         run: bun install --frozen-lockfile
 
@@ -278,6 +331,19 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         working-directory: ${{ inputs.working-directory }}
         run: bash -euo pipefail -c "$BUILD_COMMAND"
+
+      # After the version stamp and the build, so the signature covers exactly
+      # the files that are packed; `npm pack --ignore-scripts` below changes
+      # nothing in the package directory, and the publish job uploads that
+      # exact signed tarball.
+      - name: Sign the plugin package
+        if: inputs.signing-key-id != ''
+        uses: ./.github/actions/ci-workflows/node-lib/sign-plugin
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          key-id: ${{ inputs.signing-key-id }}
 
       - name: Check the packed tarball
         env:
@@ -310,31 +376,38 @@ jobs:
           [ "$missing" -eq 0 ]
           echo "Tarball: $(wc -l < "$RUNNER_TEMP/packed.txt") files, $(jq -r '.[0].size' "$RUNNER_TEMP/pack.json") bytes"
 
-      - name: Publish
+      - name: Pack the tarball for the publish job
+        id: tarball
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          DIST_TAG: ${{ inputs.dist-tag }}
-          PROVENANCE: ${{ inputs.provenance }}
-          DRY_RUN: ${{ inputs.dry-run }}
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         working-directory: ${{ inputs.working-directory }}
         run: |
-          args=(--access public --tag "$DIST_TAG" --ignore-scripts --registry "https://registry.npmjs.org/")
-          if [ "$PROVENANCE" = "true" ]; then
-            args+=(--provenance)
-          fi
-          if [ "$DRY_RUN" = "true" ]; then
-            npm publish "${args[@]}" --dry-run
-            exit 0
-          fi
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::NPM_TOKEN is not available to this repository; pass the NPM_TOKEN secret from the caller workflow"
+          set -euo pipefail
+          dest="$RUNNER_TEMP/npm-tarball"
+          mkdir -p "$dest"
+          npm pack --json --ignore-scripts --pack-destination "$dest" > "$RUNNER_TEMP/packed.json"
+          file="$dest/$(jq -r '.[0].filename' "$RUNNER_TEMP/packed.json")"
+          integrity=$(jq -r '.[0].integrity // empty' "$RUNNER_TEMP/packed.json")
+          if ! [[ "$integrity" =~ ^sha512- ]]; then
+            echo "::error::npm pack reported no sha512 integrity for ${file}"
             exit 1
           fi
-          # A throwaway userconfig keeps the token out of the checked-out tree.
-          userconfig="$RUNNER_TEMP/publish.npmrc"
-          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > "$userconfig"
-          npm publish "${args[@]}" --userconfig "$userconfig"
-          rm -f "$userconfig"
+          {
+            echo "tarball=${file}"
+            echo "integrity=${integrity}"
+            echo "artifact=npm-tarball-$(printf '%s' "${PACKAGE_NAME#@}" | tr -c 'A-Za-z0-9._-' '-')-${RELEASE_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packed ${file} (${integrity})"
+
+      - name: Keep the tarball for the publish job
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.tarball.outputs.artifact }}
+          path: ${{ steps.tarball.outputs.tarball }}
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
 
       - name: Summary
         if: always()
@@ -345,8 +418,199 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         run: |
           {
-            echo "### npm release"
+            echo "### npm release: built and packed"
             echo "* Package: \`${PACKAGE_NAME}@${RELEASE_VERSION:-unresolved}\`"
             echo "* Dry run: ${DRY_RUN}"
-            echo "* Landing on the registry is checked by common-release-finalize.yml, not here: npm can report success for a version that never appears."
+            echo "* The publish job (GitHub-hosted) uploads this tarball; landing on the registry is checked by common-release-finalize.yml: npm can report success for a version that never appears."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish to npm
+    needs: build
+    # npm trusted publishing (OIDC) only works on GitHub-hosted runners, so this
+    # is the one job that leaves the self-hosted pool (BOFF-17508). It runs no
+    # repository code: no checkout, no Bun, no install. It downloads the
+    # tarball the build job packed and runs one registry write.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the packed tarball
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/npm-tarball
+
+      # No registry-url: setup-node would write an .npmrc that reads
+      # NODE_AUTH_TOKEN, and a token must not stand in for the OIDC exchange.
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The script is the canonical actions/npm/publish-step.sh, kept inline
+      # because this job has no checkout (tests/npm-publish-job.test.ts).
+      - name: Publish to npm
+        env:
+          AUTH_MODE: ${{ inputs.auth-mode }}
+          # Empty under oidc: npm must authenticate with the OIDC token only.
+          NODE_AUTH_TOKEN: ${{ inputs.auth-mode == 'token' && secrets.NPM_TOKEN || '' }}
+          TARBALL_DIR: ${{ runner.temp }}/npm-tarball
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          ACTION: publish
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          PUBLISH_TAG: ${{ inputs.dist-tag }}
+          EXTRA_TAG: ''
+          PROVENANCE: ${{ inputs.provenance }}
+          ACCESS: public
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          # The npm publish step of the GitHub-hosted publish job (BOFF-17508).
+          # Canonical copy of the `run:` block of the "Publish to npm" step that
+          # mfe-publish.yml, mfe-release.yml, fe-libs-publish.yml and node-lib-release.yml
+          # carry inline (the hosted job has no checkout, so it cannot run a file from
+          # this repository). tests/npm-publish-job.test.ts fails when a workflow's copy
+          # differs from this file, and runs it against a stand-in npm.
+          #
+          # auth-mode oidc: npm trusted publishing. No token exists in this step and the
+          # userconfig is empty, so a missing trusted publisher fails loudly instead of
+          # falling back to a token. Only `npm publish` runs; never --provenance (npm
+          # adds provenance by itself for a public repository and refuses it for a
+          # private one).
+          # auth-mode token: NODE_AUTH_TOKEN (the NPM_TOKEN secret) through a throwaway
+          # userconfig; may also move dist-tags (ACTION=dist-tag, EXTRA_TAG).
+          registry="https://registry.npmjs.org/"
+          # Pinned npm: trusted publishing needs npm >= 11.5.1 (Node 24 bundles an older
+          # 11.x); a global install is avoided.
+          npm_cli() { npx --yes npm@11.21.3 "$@"; }
+
+          case "$AUTH_MODE" in
+            oidc | token) ;;
+            *) echo "::error::auth-mode must be 'oidc' or 'token', not '${AUTH_MODE}'"; exit 1 ;;
+          esac
+          case "$ACTION" in
+            publish | dist-tag) ;;
+            *) echo "::error::unknown publish action '${ACTION}'"; exit 1 ;;
+          esac
+          case "$ACCESS" in
+            public | restricted) ;;
+            *) echo "::error::access must be 'public' or 'restricted', not '${ACCESS}'"; exit 1 ;;
+          esac
+
+          shopt -s nullglob
+          tarballs=("$TARBALL_DIR"/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one .tgz from the build job in ${TARBALL_DIR}, found ${#tarballs[@]}"
+            exit 1
+          fi
+          tgz="${tarballs[0]}"
+          actual="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 | tr -d '\n')"
+          if [ "$actual" != "$EXPECTED_INTEGRITY" ]; then
+            echo "::error::the downloaded tarball (${actual}) is not the one the build job packed (${EXPECTED_INTEGRITY})"
+            exit 1
+          fi
+          manifest=$(tar -xzOf "$tgz" package/package.json)
+          packed="$(jq -r '.name' <<< "$manifest")@$(jq -r '.version' <<< "$manifest")"
+          if [ "$packed" != "${PACKAGE_NAME}@${RELEASE_VERSION}" ]; then
+            echo "::error::the tarball holds ${packed}, not ${PACKAGE_NAME}@${RELEASE_VERSION}"
+            exit 1
+          fi
+
+          # A throwaway userconfig: no ~/.npmrc and no setup-node registry-url token can
+          # take part in this publish.
+          userconfig="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-npmrc.XXXXXX")"
+          trap 'rm -f "$userconfig"' EXIT
+          args=(--tag "$PUBLISH_TAG" --access "$ACCESS" --ignore-scripts --registry "$registry" --userconfig "$userconfig")
+
+          if [ "$AUTH_MODE" = "oidc" ]; then
+            unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_TOKEN npm_config_token
+            if [ "$ACTION" != "publish" ] || [ -n "${EXTRA_TAG:-}" ]; then
+              echo "::error::trusted publishing only runs npm publish; a dist-tag change needs auth-mode token"
+              exit 1
+            fi
+            if [ "${PROVENANCE:-false}" = "true" ]; then
+              echo "::warning::the provenance input is ignored under trusted publishing: npm generates provenance by itself for a public repository and refuses it for a private one"
+            fi
+            # npm matches repository.url of the packed package.json against the
+            # repository in the OIDC token.
+            repo_url=$(jq -r 'if (.repository | type) == "object" then .repository.url // "" else .repository // "" end' <<< "$manifest")
+            normalized=$(sed -E -e 's#^git\+##' -e 's#^(git|ssh)://git@github\.com/#https://github.com/#' -e 's#\.git$##' -e 's#/$##' <<< "$repo_url")
+            expected="https://github.com/${GITHUB_REPOSITORY}"
+            if [ "${normalized,,}" != "${expected,,}" ]; then
+              message="package.json repository.url is '${repo_url}'; npm trusted publishing needs \"repository\": {\"type\": \"git\", \"url\": \"git+${expected}.git\"}"
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "::warning::${message}"
+              else
+                echo "::error::${message}"
+                exit 1
+              fi
+            elif [ "$normalized" != "$expected" ]; then
+              echo "::warning::package.json repository.url '${repo_url}' differs from ${expected} in letter case; npm may compare it exactly"
+            fi
+            if [ "$DRY_RUN" != "true" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+              echo "::error::no OIDC token is available: the calling job must grant 'id-token: write' (and 'contents: read')"
+              exit 1
+            fi
+          else
+            if [ "$DRY_RUN" != "true" ] && [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "::error::auth-mode token needs the NPM_TOKEN secret (secrets: inherit, or pass NPM_TOKEN)"
+              exit 1
+            fi
+            # npm expands ${NODE_AUTH_TOKEN} itself, so the file never holds the secret.
+            # shellcheck disable=SC2016
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$userconfig"
+            if [ "${PROVENANCE:-false}" = "true" ]; then args+=(--provenance); fi
+          fi
+
+          dist_tag_add() {
+            local tag="$1" attempt
+            for attempt in 1 2 3 4 5 6; do
+              if npm_cli dist-tag add "${PACKAGE_NAME}@${RELEASE_VERSION}" "$tag" --registry "$registry" --userconfig "$userconfig"; then
+                echo "Moved ${tag} to ${PACKAGE_NAME}@${RELEASE_VERSION}"
+                return 0
+              fi
+              if [ "$attempt" -lt 6 ]; then
+                echo "npm dist-tag add failed (attempt ${attempt}/6); retrying in ${DIST_TAG_RETRY_SECONDS:-20}s"
+                sleep "${DIST_TAG_RETRY_SECONDS:-20}"
+              fi
+            done
+            echo "::error::could not move ${tag} to ${PACKAGE_NAME}@${RELEASE_VERSION}"
+            return 1
+          }
+
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "$ACTION" = "dist-tag" ]; then
+              echo "dry run: would run npm dist-tag add ${PACKAGE_NAME}@${RELEASE_VERSION} ${PUBLISH_TAG}"
+            else
+              npm_cli publish "$tgz" "${args[@]}" --dry-run
+            fi
+            exit 0
+          fi
+
+          if [ "$ACTION" = "dist-tag" ]; then
+            dist_tag_add "$PUBLISH_TAG"
+            exit 0
+          fi
+
+          log="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-log.XXXXXX")"
+          status=0
+          npm_cli publish "$tgz" "${args[@]}" > "$log" 2>&1 || status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            if grep -qiE 'previously (staged|published)|cannot publish over|E409' "$log"; then
+              echo "::error::${PACKAGE_NAME}@${RELEASE_VERSION} is already on the registry and npm never replaces a version; re-run the workflow so the build picks the next free version"
+            elif [ "$AUTH_MODE" = "oidc" ]; then
+              caller="${GITHUB_WORKFLOW_REF%@*}"
+              echo "::error::npm trusted publishing refused ${PACKAGE_NAME}. Check its trusted publisher on npmjs.com: repository ${GITHUB_REPOSITORY}, workflow file ${caller##*/} (npm trust github ${PACKAGE_NAME} --file ${caller##*/} --repo ${GITHUB_REPOSITORY} --allow-publish). A package that was never published needs its first publish by hand."
+            fi
+            exit "$status"
+          fi
+          echo "Published ${PACKAGE_NAME}@${RELEASE_VERSION} under ${PUBLISH_TAG} (${AUTH_MODE})"
+          if [ -n "${EXTRA_TAG:-}" ]; then
+            dist_tag_add "$EXTRA_TAG"
+          fi
