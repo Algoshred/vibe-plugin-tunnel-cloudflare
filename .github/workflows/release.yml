@@ -1,9 +1,5 @@
-# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
 # source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
-# Local edits after vendoring (BOFF-17508): publish through npm trusted
-# publishing (auth-mode oidc, the reusable default) instead of auth-mode token,
-# so the job passes no npm token and no provenance input. Re-apply these edits
-# when re-vendoring until templates/plugin/release.yml uses oidc itself.
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
 # Every push to main publishes the next free CalVer (YYYY.MDD.PATCH) of the
@@ -13,20 +9,29 @@
 #
 # node-lib-release.yml runs a frozen install, `boff sanity --force` (format
 # check, lint, bun check, build with `tsc --emitDeclarationOnly`, tests), stamps
-# the version, rebuilds, checks the tarball and publishes. Under trusted
-# publishing npm adds provenance by itself for a public repository and skips it
-# for a private one, so no provenance flag is passed. common-release-finalize.yml then waits until
-# npm actually serves the version, verifies the tarball digest, tags the
-# released commit and creates the GitHub Release.
+# the version, rebuilds, checks the tarball and publishes.
+# common-release-finalize.yml then waits until npm actually serves the
+# version, verifies the tarball digest, tags the released commit and creates
+# the GitHub Release.
 #
-# npm trusted publishing (BOFF-17508): the publish job of the reusable workflow
-# runs on a GitHub-hosted runner and authenticates with GitHub OIDC, so this
-# job grants `id-token: write` and passes no npm token (NPMJS_VIBECONTROLS_TOKEN
-# is no longer used for publishing). npm checks the name of THIS file; each
-# package is registered once with
-#   npm trust github @vibecontrols/<repo> --file release.yml --repo Algoshred/<repo> --allow-publish --yes
-# A registration expires unless a publish from this file succeeds within two
-# days. Keep package.json "repository" at git+https://github.com/Algoshred/<repo>.git.
+# npm trusted publishing (BOFF-17508): the publish job authenticates with
+# GitHub Actions OIDC (auth-mode oidc, the reusable workflow's default), so no
+# npm token is passed and the calling job grants `id-token: write`. npm adds
+# provenance by itself when the repository is public and skips it when it is
+# private, so no provenance input is passed either. npm checks the name of
+# THIS file, so the package trusts Algoshred/<repository> + release.yml,
+# registered once with
+#   npm trust github @vibecontrols/<repository> --file release.yml --repo Algoshred/<repository> --allow-publish --yes
+# Renaming this file or publishing from another workflow breaks publishing
+# until the registration is changed on npmjs.com, and a registration expires
+# unless a publish from this file succeeds within two days. Keep package.json
+# "repository" at git+https://github.com/Algoshred/<repository>.git.
+#
+# Rollback only: if trusted publishing has to be switched off for a plugin,
+# add `auth-mode: token` under `with:` and pass the repository secret as
+# `NPM_TOKEN: ${{ secrets.NPMJS_VIBECONTROLS_TOKEN }}` under `secrets:` (and
+# `provenance: ${{ !github.event.repository.private }}` to keep provenance).
+# Do not keep that change once the trusted publisher works again.
 #
 # Vendored with scripts/vendor.ts together with plugin/pr-check.yml.
 name: Release
@@ -76,6 +81,8 @@ jobs:
       # Without the variable the release is not signed, as before.
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
     secrets:
+      # No npm token: the publish uses OIDC, and installs need no token
+      # because every dependency is public.
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
 
   finalize:

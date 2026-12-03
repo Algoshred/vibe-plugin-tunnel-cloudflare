@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
 # source: actions/common/setup-bun-install/action.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # setup-bun-install: Bun from the repo's version file, a restored install cache,
 # the lockfile drift guard, a frozen install and (when the repo uses
@@ -27,7 +27,10 @@ inputs:
     required: false
     default: 'true'
   cache-mode:
-    description: 'write: restore and save the install cache (main). read: restore only (pull requests). off: no cache.'
+    description: >-
+      write: restore and save the install cache (main). The key is the Bun version and the ISO week, so main
+      saves at most once a week and each save starts from an empty cache. read: restore only (pull requests),
+      falling back to an earlier week. off: no cache. Only write mode lets setup-bun cache its own binary.
     required: false
     default: write
   npm-token:
@@ -56,6 +59,7 @@ runs:
       env:
         VERSION_FILE: ${{ inputs.bun-version-file }}
         CACHE_MODE: ${{ inputs.cache-mode }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
         case "$CACHE_MODE" in
@@ -73,11 +77,28 @@ runs:
         fi
         echo "bun-version=${version}" >> "$GITHUB_OUTPUT"
         echo "Bun ${version} (from ${VERSION_FILE})"
+        # The install cache key is the Bun version plus the ISO week (BOFF-17809).
+        # The old key added the lockfile hash and a write restored by prefix, so
+        # every lockfile change on main saved a new entry that also carried every
+        # package earlier lockfiles had (600 MB to 1.7 GB each, billed as egress
+        # from the eks-ci runners). Now main saves once a week, starting cold, and
+        # `bun install` fetches the packages a later lockfile adds.
+        # A repository that installs in several directories keeps one entry per
+        # directory, so one lockfile's packages never stand in for another's.
+        week=$(date -u +%G-W%V)
+        if [ "$WORKING_DIRECTORY" = "." ]; then
+          echo "cache-week=${week}" >> "$GITHUB_OUTPUT"
+        else
+          echo "cache-week=${week}-$(printf '%s' "$WORKING_DIRECTORY" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Setup Bun
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version-file: ${{ inputs.working-directory == '.' && inputs.bun-version-file || format('{0}/{1}', inputs.working-directory, inputs.bun-version-file) }}
+        # Only write mode may save the Bun binary cache: pull request saves are
+        # billed egress and no later run can restore them (BOFF-17809).
+        no-cache: ${{ inputs.cache-mode != 'write' }}
 
     - name: Restore and save the install cache
       id: cache-write
@@ -85,9 +106,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.bun/install/cache
-        key: ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}
-        restore-keys: |
-          ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-
+        key: ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-${{ steps.version.outputs.cache-week }}
 
     - name: Restore the install cache (read-only)
       id: cache-read
@@ -95,7 +114,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.bun/install/cache
-        key: ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}
+        key: ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-${{ steps.version.outputs.cache-week }}
         restore-keys: |
           ${{ runner.os }}-bun-${{ steps.version.outputs.bun-version }}-
 

@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
 # source: .github/workflows/plugin-pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Reusable PR check for public vibe plugins (`vibe-plugin-*`, plan sections 8.3
 # and 10.7). Plugin repositories are PUBLIC and cannot call this private
@@ -217,9 +217,9 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version-file: ${{ inputs.working-directory == '.' && '.bun-version' || format('{0}/.bun-version', inputs.working-directory) }}
-          # No Bun binary cache saves from pull requests: saves are billed egress (BOFF-17809).
+          # No binary cache saves from pull requests: saves are billed egress (BOFF-17809).
           no-cache: ${{ github.event_name == 'pull_request' }}
+          bun-version-file: ${{ inputs.working-directory == '.' && '.bun-version' || format('{0}/.bun-version', inputs.working-directory) }}
 
       - name: bun audit --audit-level=high
         working-directory: ${{ inputs.working-directory }}
