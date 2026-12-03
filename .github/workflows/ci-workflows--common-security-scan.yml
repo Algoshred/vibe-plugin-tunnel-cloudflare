@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
 # source: .github/workflows/common-security-scan.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Reusable security scan: Trivy (filesystem) and gitleaks (history + net change).
 #

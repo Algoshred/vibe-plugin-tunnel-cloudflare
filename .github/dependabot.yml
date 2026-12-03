@@ -7,7 +7,7 @@ registries:
   burdenoff-npmjs:
     type: "npm-registry"
     url: "https://registry.npmjs.org"
-    token: "${{secrets.NPM_TOKEN}}"
+    token: "${{secrets.NPM_READ_TOKEN}}"
     replaces-base: true
 updates:
   - package-ecosystem: "bun"
