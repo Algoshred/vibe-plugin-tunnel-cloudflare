@@ -1,13 +1,19 @@
 # =============================================================================
-# Manual unpublish of @vibecontrols/vibe-plugin-tunnel-cloudflare versions from npmjs.
+# Unpublish or deprecate versions of @vibecontrols/vibe-plugin-tunnel-cloudflare
+# on npmjs: an npm owner action only.
 # =============================================================================
-# Uses the same NPM_TOKEN granular token as release.yml.
-# BOFF-17508: release.yml now publishes through npm trusted publishing (OIDC)
-# and holds no npm token. Trusted publishing cannot unpublish or deprecate, and
-# the npm publish tokens are being retired, so this workflow stops working once
-# its token is revoked. Unpublish or deprecate from a maintainer's own npm
-# session with 2FA instead (npm unpublish / npm deprecate).
-# Within the npm 72-hour unpublish window; after that, falls back to deprecate.
+# BOFF-17508: every Algoshred npm package now publishes through npm trusted
+# publishing (OIDC), and the npm publish tokens this workflow used to read
+# (NPM_TOKEN / NPMJS_VIBECONTROLS_TOKEN) are retired. Trusted publishing can
+# only publish: it cannot unpublish or deprecate. Both operations therefore
+# need an owner of the @vibecontrols npm organization, signed in to their own
+# npm session with two-factor authentication.
+#
+# Dispatching this workflow does not touch the registry. It validates the
+# inputs, prints the exact commands for the npm owner to run (also in the job
+# summary), and then fails on purpose so nobody mistakes it for a completed
+# unpublish. npm only allows an unpublish within 72 hours of publishing; after
+# that, deprecate instead.
 # =============================================================================
 
 name: NPM Unpublish
@@ -36,40 +42,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Configure npmjs auth
+      - name: Hand the request to an npm owner
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          cat > ~/.npmrc <<EOF
-          //registry.npmjs.org/:_authToken=${NPM_TOKEN}
-          registry=https://registry.npmjs.org/
-          EOF
-          chmod 600 ~/.npmrc
-
-      - name: Verify identity
-        run: npm whoami --registry https://registry.npmjs.org/
-
-      - name: Run ${{ inputs.mode }}
-        env:
+          PACKAGE: "@vibecontrols/vibe-plugin-tunnel-cloudflare"
           MODE: ${{ inputs.mode }}
           VERSIONS_RAW: ${{ inputs.versions }}
           DEPRECATE_MSG: ${{ inputs.message }}
         run: |
-          set -u
-          VERSIONS=$(echo "$VERSIONS_RAW" | tr ',\n' '  ' | tr -s ' ')
-          for v in $VERSIONS; do
-            [ -z "$v" ] && continue
-            spec="@vibecontrols/vibe-plugin-tunnel-cloudflare@$v"
-            echo "::group::$MODE $spec"
-            if [ "$MODE" = "unpublish" ]; then
-              npm unpublish "$spec" --registry https://registry.npmjs.org/ || \
-                echo "::warning::unpublish $spec failed (may be >72h old or not present)"
-            else
-              npm deprecate "$spec" "$DEPRECATE_MSG" --registry https://registry.npmjs.org/ || \
-                echo "::warning::deprecate $spec failed"
+          set -euo pipefail
+          msg=${DEPRECATE_MSG//\'/}
+          cmds=()
+          for v in $(printf '%s' "$VERSIONS_RAW" | tr ',\n\t' '   '); do
+            if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::'$v' is not a version"
+              exit 1
             fi
-            echo "::endgroup::"
+            if [ "$MODE" = "unpublish" ]; then
+              cmds+=("npm unpublish '$PACKAGE@$v'")
+            else
+              cmds+=("npm deprecate '$PACKAGE@$v' '$msg'")
+            fi
           done
-
-      - name: Show remaining versions
-        run: npm view @vibecontrols/vibe-plugin-tunnel-cloudflare versions --json --registry https://registry.npmjs.org/ || true
+          if [ "${#cmds[@]}" -eq 0 ]; then
+            echo "::error::No versions given"
+            exit 1
+          fi
+          {
+            echo "### npm $MODE $PACKAGE needs an npm owner"
+            echo
+            echo "CI holds no npm token that can $MODE (BOFF-17508). Ask an owner of the"
+            echo "@vibecontrols npm organization to run these from their own npm session (2FA):"
+            echo
+            echo '```sh'
+            printf '%s\n' "${cmds[@]}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "${cmds[@]}"
+          echo "::error title=npm owner session required::npm $MODE cannot run in CI: trusted publishing only publishes and the npm publish tokens are retired (BOFF-17508). Ask an owner of the @vibecontrols npm organization to run the commands above (also in the job summary) from their own npm session with 2FA."
+          exit 1
