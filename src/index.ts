@@ -751,13 +751,45 @@ export class CloudflareTunnelProvider implements TunnelProvider {
   }
 
   async listSessions(tunnelId: string): Promise<TunnelSessionInfo[]> {
-    const raw = await this.storage.get(STORAGE_NS, `sessions:${tunnelId}`);
+    const tunnels = await this.loadTunnels();
+    const exists = tunnels.some((t) => t.id === tunnelId);
+    const key = `sessions:${tunnelId}`;
+    if (!exists) {
+      // Clean up any orphaned session entry left over for a deleted tunnel.
+      await this.storage.delete(STORAGE_NS, key);
+      return [];
+    }
+    const raw = await this.storage.get(STORAGE_NS, key);
     if (!raw) return [];
     try {
       return JSON.parse(raw) as TunnelSessionInfo[];
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Remove any orphan `sessions:<tunnelId>` entries whose parent tunnel record
+   * no longer exists in storage.
+   */
+  async pruneOrphanSessions(): Promise<number> {
+    const tunnels = await this.loadTunnels();
+    const validIds = new Set(tunnels.map((t) => t.id));
+    const keys = await this.storage.list(STORAGE_NS);
+    let pruned = 0;
+    const nsPrefix = `${STORAGE_NS}:`;
+    for (const rawKey of keys) {
+      const key = rawKey.startsWith(nsPrefix)
+        ? rawKey.slice(nsPrefix.length)
+        : rawKey;
+      if (!key.startsWith("sessions:")) continue;
+      const tid = key.slice("sessions:".length);
+      if (!validIds.has(tid)) {
+        await this.storage.delete(STORAGE_NS, key);
+        pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   async stop(tunnelId: string): Promise<void> {
@@ -879,14 +911,18 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       await this.stop(tunnelId);
     }
 
-    // Remove the record entirely from storage.
+    // Remove the tunnel record and its independent session entry (idempotent).
     await this.removeTunnelRecord(tunnelId);
+    await this.storage.delete(STORAGE_NS, `sessions:${tunnelId}`);
+    await this.pruneOrphanSessions();
 
     // A deleted agent tunnel has nothing left to supervise.
     if (tunnelId === this.agentTunnelId) {
       this.agentTunnelDisabled = true;
       this.supervisor.stop();
       this.agentTunnelId = null;
+      await this.storage.delete(STORAGE_NS, KEY_AGENT_URL);
+      await this.storage.delete(STORAGE_NS, KEY_AGENT_PID);
     }
 
     this.log.info(`Tunnel ${tunnelId} deleted`);

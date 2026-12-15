@@ -89,7 +89,7 @@
     "yaml": ">=2.8.3",
     "picomatch": ">=4.0.4",
     "immutable": ">=3.8.3",
-    "minimatch": ">=10.2.3"
+    "minimatch": ">=11.0.7"
   },
   "packageManager": "bun@1.4.4",
   "boff": {
