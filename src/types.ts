@@ -47,6 +47,8 @@ export interface IssueSessionRequest {
   subdomain?: string;
   customDomain?: string;
   ttlSeconds?: number;
+  /** Optional ISO-8601 expiry timestamp from the control plane (BOFF-25831). */
+  expiresAt?: string;
   metadata?: Record<string, unknown>;
   controlPlanePayload?: Record<string, unknown>;
 }
@@ -81,6 +83,8 @@ export interface TunnelInfo {
   sessionId?: string;
   shardId?: string;
   pid?: number;
+  /** ISO-8601 timestamp after which the plugin stops this tunnel locally. */
+  expiresAt?: string;
   createdAt: string;
   updatedAt?: string;
   metrics?: TunnelMetrics;
