@@ -72,7 +72,8 @@
     "dist/**/*",
     "!dist/**/*.map",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "vibe-plugin.sig.json"
   ],
   "overrides": {
     "lodash": ">=4.17.21",

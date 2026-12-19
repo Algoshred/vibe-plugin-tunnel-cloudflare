@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
+# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
 # source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
@@ -75,11 +75,13 @@ jobs:
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
       verify-command: ./node_modules/.bin/boff sanity --force
-      # Plugin signing (BOFF-16561): a repository whose plugin the agent
-      # requires to be signed (every desk plugin) sets the variable
+      # Plugin signing (BOFF-16561, BOFF-25800): every VibeControls plugin
+      # release must be signed with the repository variable
       # VIBE_PLUGIN_SIGNING_KEY_ID and the secret VIBE_PLUGIN_SIGNING_KEY.
-      # Without the variable the release is not signed, as before.
+      # With require-signing: true, a missing key id or secret fails the
+      # release instead of publishing an unsigned tarball.
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
+      require-signing: true
     secrets:
       # No npm token: the publish uses OIDC, and installs need no token
       # because every dependency is public.

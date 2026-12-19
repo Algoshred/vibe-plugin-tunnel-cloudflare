@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
+# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
 # source: actions/common/setup-bun-install/action.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # setup-bun-install: Bun from the repo's version file, a restored install cache,
 # the lockfile drift guard, a frozen install and (when the repo uses

@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@9542b2515859242d43dcadd93ba8678e6d0aef0b # v2026.1203.2
+# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
 # source: .github/workflows/node-lib-release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Moved from algoshred/dev .github/workflows/node-lib-release.yml (BOFF-10675, plan section 8).
 # Behaviour is unchanged; the dev copy stays for its existing callers. Added:
@@ -145,10 +145,15 @@ on:
         type: string
         default: "oidc"
       signing-key-id:
-        description: "Id of the VibeControls plugin signing key (BOFF-16561). When set, the built package is signed with the PLUGIN_SIGNING_KEY secret and the packed tarball is verified before publishing. Empty = do not sign."
+        description: "Id of the VibeControls plugin signing key (BOFF-16561). When set, the built package is signed with the PLUGIN_SIGNING_KEY secret and the packed tarball is verified before publishing. Empty = do not sign unless require-signing is true."
         required: false
         type: string
         default: ""
+      require-signing:
+        description: "Fail the release if plugin signing is not configured (signing-key-id or PLUGIN_SIGNING_KEY missing) (BOFF-25800). Set true for VibeControls plugins; defaults to false so non-plugin npm packages are unaffected."
+        required: false
+        type: boolean
+        default: false
       macos-notarise:
         description: "Sign the macOS app bundle with the Developer ID certificate and notarise it in the build command (BOFF-18070). Needs the five APPLE_* secrets and a macOS runner. Exported to the build command as MACOS_NOTARISE=true|false."
         required: false
@@ -162,7 +167,7 @@ on:
         description: "Read-only token for private dependencies. NPM_TOKEN is never used for installs (BOFF-17508)."
         required: false
       PLUGIN_SIGNING_KEY:
-        description: "Ed25519 private key (PKCS#8 PEM) that signs a VibeControls plugin. Required when signing-key-id is set."
+        description: "Ed25519 private key (PKCS#8 PEM) that signs a VibeControls plugin. Required when signing-key-id is set or require-signing is true."
         required: false
       APPLE_DEVELOPER_ID_P12:
         description: "Base64 of the Developer ID Application certificate and private key (.p12). Build command only; required when macos-notarise is true."
@@ -398,12 +403,26 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         run: bash -euo pipefail -c "$BUILD_COMMAND"
 
+      # Fails closed when the caller requires plugin signing (BOFF-25800) so an
+      # unconfigured plugin repository can never silently publish an unsigned
+      # tarball that the agent would refuse.
+      - name: Check plugin signing configuration
+        if: inputs.require-signing
+        env:
+          SIGNING_KEY_ID: ${{ inputs.signing-key-id }}
+        run: |
+          key_id="${SIGNING_KEY_ID:-}"
+          if [ -z "${key_id//[[:space:]]/}" ]; then
+            echo "::error::require-signing is true but signing-key-id is empty; set repository variable VIBE_PLUGIN_SIGNING_KEY_ID and repository secret VIBE_PLUGIN_SIGNING_KEY before releasing"
+            exit 1
+          fi
+
       # After the version stamp and the build, so the signature covers exactly
       # the files that are packed; `npm pack --ignore-scripts` below changes
       # nothing in the package directory, and the publish job uploads that
       # exact signed tarball.
       - name: Sign the plugin package
-        if: inputs.signing-key-id != ''
+        if: inputs.signing-key-id != '' || inputs.require-signing
         uses: ./.github/actions/ci-workflows/node-lib/sign-plugin
         env:
           PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
@@ -520,6 +539,7 @@ jobs:
       # The script is the canonical actions/npm/publish-step.sh, kept inline
       # because this job has no checkout (tests/npm-publish-job.test.ts).
       - name: Publish to npm
+        id: publish
         env:
           AUTH_MODE: ${{ inputs.auth-mode }}
           # Empty under oidc: npm must authenticate with the OIDC token only.
@@ -568,24 +588,50 @@ jobs:
             *) echo "::error::access must be 'public' or 'restricted', not '${ACCESS}'"; exit 1 ;;
           esac
 
+          # CANDIDATES (BOFF-7907): one "version integrity" line per tarball, the build's
+          # version first. When the build allocated the version automatically it also
+          # packed the next few patches, because npm lists a new version only after it
+          # has processed it (about 20 minutes) and a back-to-back merge can pick a
+          # version npm already holds. Without CANDIDATES there is one: the build's.
+          candidates=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && candidates+=("$line")
+          done <<< "${CANDIDATES:-${RELEASE_VERSION} ${EXPECTED_INTEGRITY}}"
+          if [ "${candidates[0]}" != "${RELEASE_VERSION} ${EXPECTED_INTEGRITY}" ]; then
+            echo "::error::the first publish candidate (${candidates[0]}) is not the build's ${RELEASE_VERSION} ${EXPECTED_INTEGRITY}"
+            exit 1
+          fi
+
           shopt -s nullglob
           tarballs=("$TARBALL_DIR"/*.tgz)
-          if [ "${#tarballs[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one .tgz from the build job in ${TARBALL_DIR}, found ${#tarballs[@]}"
+          if [ "${#tarballs[@]}" -ne "${#candidates[@]}" ]; then
+            echo "::error::expected ${#candidates[@]} .tgz from the build job in ${TARBALL_DIR}, found ${#tarballs[@]}"
             exit 1
           fi
-          tgz="${tarballs[0]}"
-          actual="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 | tr -d '\n')"
-          if [ "$actual" != "$EXPECTED_INTEGRITY" ]; then
-            echo "::error::the downloaded tarball (${actual}) is not the one the build job packed (${EXPECTED_INTEGRITY})"
-            exit 1
-          fi
-          manifest=$(tar -xzOf "$tgz" package/package.json)
-          packed="$(jq -r '.name' <<< "$manifest")@$(jq -r '.version' <<< "$manifest")"
-          if [ "$packed" != "${PACKAGE_NAME}@${RELEASE_VERSION}" ]; then
-            echo "::error::the tarball holds ${packed}, not ${PACKAGE_NAME}@${RELEASE_VERSION}"
-            exit 1
-          fi
+          # Every tarball must be one the build job packed, for the package and version
+          # it was packed for, before anything is uploaded.
+          declare -A file_of=()
+          for f in "${tarballs[@]}"; do
+            file_of["sha512-$(openssl dgst -sha512 -binary "$f" | base64 | tr -d '\n')"]="$f"
+          done
+          manifest=""
+          for c in "${candidates[@]}"; do
+            version="${c%% *}"
+            integrity="${c#* }"
+            f="${file_of[$integrity]:-}"
+            if [ -z "$f" ]; then
+              echo "::error::the downloaded tarball is not the one the build job packed (${integrity}) for ${version}"
+              exit 1
+            fi
+            m=$(tar -xzOf "$f" package/package.json)
+            packed="$(jq -r '.name' <<< "$m")@$(jq -r '.version' <<< "$m")"
+            if [ "$packed" != "${PACKAGE_NAME}@${version}" ]; then
+              echo "::error::the tarball holds ${packed}, not ${PACKAGE_NAME}@${version}"
+              exit 1
+            fi
+            [ -n "$manifest" ] || manifest="$m"
+          done
+          tgz="${file_of[$EXPECTED_INTEGRITY]}"
 
           # A throwaway userconfig: no ~/.npmrc and no setup-node registry-url token can
           # take part in this publish.
@@ -633,11 +679,14 @@ jobs:
             if [ "${PROVENANCE:-false}" = "true" ]; then args+=(--provenance); fi
           fi
 
+          out="${GITHUB_OUTPUT:-/dev/null}"
+          published="$RELEASE_VERSION"
+
           dist_tag_add() {
             local tag="$1" attempt
             for attempt in 1 2 3 4 5 6; do
-              if npm_cli dist-tag add "${PACKAGE_NAME}@${RELEASE_VERSION}" "$tag" --registry "$registry" --userconfig "$userconfig"; then
-                echo "Moved ${tag} to ${PACKAGE_NAME}@${RELEASE_VERSION}"
+              if npm_cli dist-tag add "${PACKAGE_NAME}@${published}" "$tag" --registry "$registry" --userconfig "$userconfig"; then
+                echo "Moved ${tag} to ${PACKAGE_NAME}@${published}"
                 return 0
               fi
               if [ "$attempt" -lt 6 ]; then
@@ -645,9 +694,14 @@ jobs:
                 sleep "${DIST_TAG_RETRY_SECONDS:-20}"
               fi
             done
-            echo "::error::could not move ${tag} to ${PACKAGE_NAME}@${RELEASE_VERSION}"
+            echo "::error::could not move ${tag} to ${PACKAGE_NAME}@${published}"
             return 1
           }
+
+          if [ "$ACTION" = "dist-tag" ] && [ "${#candidates[@]}" -ne 1 ]; then
+            echo "::error::a dist-tag move takes exactly one version, not ${#candidates[@]} candidates"
+            exit 1
+          fi
 
           if [ "$DRY_RUN" = "true" ]; then
             if [ "$ACTION" = "dist-tag" ]; then
@@ -655,28 +709,58 @@ jobs:
             else
               npm_cli publish "$tgz" "${args[@]}" --dry-run
             fi
+            {
+              echo "version=${RELEASE_VERSION}"
+              echo "integrity=${EXPECTED_INTEGRITY}"
+            } >> "$out"
             exit 0
           fi
 
           if [ "$ACTION" = "dist-tag" ]; then
             dist_tag_add "$PUBLISH_TAG"
+            {
+              echo "version=${RELEASE_VERSION}"
+              echo "integrity=${EXPECTED_INTEGRITY}"
+            } >> "$out"
             exit 0
           fi
 
+          # One upload per candidate, in order. The next candidate is tried only when npm
+          # refused this one because it already holds this exact version: then nothing
+          # was written. Any other failure (auth, network, a 409 for another reason, a
+          # response that never came) stops here, so a version is never uploaded twice.
           log="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-log.XXXXXX")"
-          status=0
-          npm_cli publish "$tgz" "${args[@]}" > "$log" 2>&1 || status=$?
-          cat "$log"
-          if [ "$status" -ne 0 ]; then
-            if grep -qiE 'previously (staged|published)|cannot publish over|E409' "$log"; then
-              echo "::error::${PACKAGE_NAME}@${RELEASE_VERSION} is already on the registry and npm never replaces a version; re-run the workflow so the build picks the next free version"
+          n="${#candidates[@]}"
+          for ((i = 0; i < n; i++)); do
+            published="${candidates[$i]%% *}"
+            integrity="${candidates[$i]#* }"
+            tgz="${file_of[$integrity]}"
+            status=0
+            npm_cli publish "$tgz" "${args[@]}" > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" -eq 0 ]; then
+              break
+            fi
+            if grep -qiE 'cannot publish over (the )?previously (staged|published) version' "$log" \
+              && grep -qE "(^|[^0-9.])${published//./\\.}([^0-9.]|\\.([^0-9]|$)|$)" "$log"; then
+              if [ $((i + 1)) -lt "$n" ]; then
+                echo "::notice::npm already holds ${PACKAGE_NAME}@${published} (its version listing lags behind publishes); trying ${candidates[$((i + 1))]%% *}"
+                continue
+              fi
+              echo "::error::npm already holds ${PACKAGE_NAME}@${published}, the last of ${n} candidate version(s), and npm never replaces a version. Re-run the workflow once npm lists the versions it holds, so the build computes a free one"
+            elif grep -qiE 'previously (staged|published)|cannot publish over|E409' "$log"; then
+              echo "::error::npm refused ${PACKAGE_NAME}@${published} with a conflict that does not name this version as already published; nothing else is uploaded. Check the registry before re-running"
             elif [ "$AUTH_MODE" = "oidc" ]; then
               caller="${GITHUB_WORKFLOW_REF%@*}"
               echo "::error::npm trusted publishing refused ${PACKAGE_NAME}. Check its trusted publisher on npmjs.com: repository ${GITHUB_REPOSITORY}, workflow file ${caller##*/} (npm trust github ${PACKAGE_NAME} --file ${caller##*/} --repo ${GITHUB_REPOSITORY} --allow-publish). A package that was never published needs its first publish by hand."
             fi
             exit "$status"
-          fi
-          echo "Published ${PACKAGE_NAME}@${RELEASE_VERSION} under ${PUBLISH_TAG} (${AUTH_MODE})"
+          done
+          {
+            echo "version=${published}"
+            echo "integrity=${integrity}"
+          } >> "$out"
+          echo "Published ${PACKAGE_NAME}@${published} under ${PUBLISH_TAG} (${AUTH_MODE})"
           if [ -n "${EXTRA_TAG:-}" ]; then
             dist_tag_add "$EXTRA_TAG"
           fi
