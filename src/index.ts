@@ -40,6 +40,12 @@ import {
 } from "@vibecontrols/plugin-sdk/install";
 
 import { AgentTunnelSupervisor } from "./agent-tunnel-supervisor.js";
+import {
+  isDnsNotReadyError,
+  isQuickTunnelUrl,
+  TunnelReachabilityMonitor,
+  type TunnelReachabilityMonitorDeps,
+} from "./reachability.js";
 import type {
   AgentStorageProvider,
   IssueSessionRequest,
@@ -47,8 +53,31 @@ import type {
   TunnelProtocol,
   TunnelProvider,
   TunnelProviderCapabilities,
+  TunnelReachabilityInfo,
+  TunnelReachabilityState,
   TunnelSessionInfo,
 } from "./types.js";
+
+export {
+  isDnsNotReadyError,
+  isQuickTunnelUrl,
+  TunnelReachabilityMonitor,
+  type TunnelReachabilityInfo,
+  type TunnelReachabilityMonitorDeps,
+  type TunnelReachabilityState,
+};
+
+/**
+ * Normalize `AGENT_TUNNEL` env flag. Returns true when explicitly disabled via
+ * `"false"` or `"0"` (case-insensitive, trimmed). Unset or any other value
+ * preserves the default enabled behaviour.
+ */
+export function isAgentTunnelDisabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (env.AGENT_TUNNEL ?? "").trim().toLowerCase();
+  return raw === "false" || raw === "0";
+}
 
 // cloudflared release manifest is the SDK's single shared `CLOUDFLARED_DOWNLOADS`
 // (imported above) — the agent's pre-registration bootstrap tunnel uses the same
@@ -244,6 +273,11 @@ export function isUsableAgentTunnel(info: TunnelInfo): boolean {
 // CloudflareTunnelProvider
 // ---------------------------------------------------------------------------
 
+export interface CloudflareTunnelProviderOptions {
+  /** Override reachability monitor deps (tests). */
+  reachability?: TunnelReachabilityMonitorDeps;
+}
+
 export class CloudflareTunnelProvider implements TunnelProvider {
   readonly name = PROVIDER_NAME;
 
@@ -259,6 +293,8 @@ export class CloudflareTunnelProvider implements TunnelProvider {
    * path, so losing it silently is what makes an agent look Degraded.
    */
   private readonly supervisor: AgentTunnelSupervisor;
+  /** Non-blocking external DNS/HTTP reachability tracker (BOFF-25899). */
+  private readonly reachabilityMonitor: TunnelReachabilityMonitor;
   /** Local port the agent tunnel fronts — needed to rebuild it after a crash. */
   private agentTunnelPort: number | null = null;
   /** Tunnel record id of the agent tunnel, when this provider spawned it. */
@@ -281,12 +317,26 @@ export class CloudflareTunnelProvider implements TunnelProvider {
    */
   private readonly startEpoch = new Map<string, number>();
 
-  constructor(hostServices: HostServices) {
+  constructor(
+    hostServices: HostServices,
+    options: CloudflareTunnelProviderOptions = {},
+  ) {
     // The agent's runtime storage surface is richer than the SDK's neutral
     // StorageProvider (delete returns void; deleteAll sweeper). Narrow via
     // a single structural cast at the boundary.
     this.storage = hostServices.storage as unknown as AgentStorageProvider;
     this.log = new BoundLogger(hostServices.logger, PROVIDER_NAME);
+    this.reachabilityMonitor = new TunnelReachabilityMonitor({
+      log: {
+        info: (message, meta) => this.log.info(message, meta),
+        warn: (message, meta) => this.log.warn(message, meta),
+      },
+      onStateChange: async (info) => {
+        await this.syncReachabilityToStorage(info);
+        await options.reachability?.onStateChange?.(info);
+      },
+      ...options.reachability,
+    });
     this.supervisor = new AgentTunnelSupervisor({
       getAgentTunnelPid: () => this.readAgentTunnelPid(),
       isAlive: (pid) => isProcessAlive(pid),
@@ -298,6 +348,36 @@ export class CloudflareTunnelProvider implements TunnelProvider {
         warn: (message, meta) => this.log.warn(message, meta),
       },
     });
+  }
+
+  /**
+   * Persist updated reachability metadata onto the tracked agent tunnel row
+   * so `getStatus()` / `list()` reflect live DNS propagation transitions.
+   */
+  private async syncReachabilityToStorage(
+    info: TunnelReachabilityInfo,
+  ): Promise<void> {
+    if (!this.agentTunnelId) return;
+    try {
+      const tunnels = await this.loadTunnels();
+      const idx = tunnels.findIndex((t) => t.id === this.agentTunnelId);
+      if (idx < 0 || tunnels[idx]!.url !== info.url) return;
+      tunnels[idx] = {
+        ...tunnels[idx]!,
+        updatedAt: info.checkedAt,
+        metadata: {
+          ...tunnels[idx]!.metadata,
+          reachability: info.state,
+          reachabilityCheckedAt: info.checkedAt,
+          ...(info.lastError
+            ? { reachabilityError: info.lastError }
+            : { reachabilityError: undefined }),
+        },
+      };
+      await this.saveTunnels(tunnels);
+    } catch {
+      /* best effort: reachability metadata sync must never throw */
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -333,6 +413,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
    * hostname that has already gone NXDOMAIN.
    */
   private async clearAgentTunnelKeys(): Promise<void> {
+    this.reachabilityMonitor.clear();
     await this.storage.delete(STORAGE_NS, KEY_AGENT_URL);
     await this.storage.delete(STORAGE_NS, KEY_AGENT_PID);
   }
@@ -638,12 +719,18 @@ export class CloudflareTunnelProvider implements TunnelProvider {
 
     try {
       const url = await extractTunnelUrl(proc);
+      const initialReachability = isQuickTunnelUrl(url)
+        ? "propagating"
+        : "reachable";
       const activeInfo: TunnelInfo = {
         ...info,
         // A retry after a rate-limit reuses the record, so the previous
         // attempt's degraded markers are still on it. Leaving them would make
         // a genuinely healthy tunnel read as degraded forever.
-        metadata: withoutDegradedMarkers(info.metadata),
+        metadata: {
+          ...withoutDegradedMarkers(info.metadata),
+          reachability: initialReachability,
+        },
         url,
         managedHostname: new URL(url).host,
         status: "active",
@@ -651,6 +738,9 @@ export class CloudflareTunnelProvider implements TunnelProvider {
         updatedAt: new Date().toISOString(),
       };
       await this.upsertTunnel(activeInfo);
+      if (isAgentTunnel || tunnelId === this.agentTunnelId) {
+        this.reachabilityMonitor.track(url);
+      }
       this.log.info(`Tunnel ${tunnelId} active at ${url} (PID ${proc.pid})`);
       return activeInfo;
     } catch (err) {
@@ -808,6 +898,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       if (tunnelId === this.agentTunnelId) {
         this.agentTunnelDisabled = true;
         this.supervisor.stop();
+        this.reachabilityMonitor.clear();
       }
       await this.stopInternal(tunnelId);
     } finally {
@@ -874,8 +965,9 @@ export class CloudflareTunnelProvider implements TunnelProvider {
   }
 
   async getActiveTunnelUrl(): Promise<string | null> {
-    // In external-tunnel mode (AGENT_TUNNEL=false), the URL is passed via env var.
-    const envUrl = process.env.AGENT_TUNNEL_URL;
+    // In external-tunnel mode (AGENT_TUNNEL=false + AGENT_TUNNEL_URL), the URL
+    // is passed via env var.
+    const envUrl = (process.env.AGENT_TUNNEL_URL ?? "").trim();
     if (envUrl) return envUrl;
 
     const url = await this.storage.get(STORAGE_NS, KEY_AGENT_URL);
@@ -891,6 +983,85 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     if (pid !== null && !isProcessAlive(pid)) return null;
 
     return url;
+  }
+
+  /**
+   * Non-blocking external DNS/HTTP reachability state for the active agent
+   * tunnel (BOFF-25899). Distinguishes fresh trycloudflare DNS propagation
+   * (`propagating`) from confirmed availability (`reachable`) and prolonged
+   * unreachability (`unreachable`).
+   */
+  async getTunnelReachability(): Promise<TunnelReachabilityInfo | null> {
+    const envUrl = (process.env.AGENT_TUNNEL_URL ?? "").trim();
+    if (envUrl) {
+      const nowIso = new Date().toISOString();
+      return {
+        state: "reachable",
+        url: envUrl,
+        checkedAt: nowIso,
+        firstSeenAt: nowIso,
+        attempts: 0,
+      };
+    }
+    return this.reachabilityMonitor.getState();
+  }
+
+  /**
+   * Reap any stale agent tunnel left over from a prior run (e.g. after a soft
+   * stop or switching an agent to `AGENT_TUNNEL=false`). Stops any still-alive
+   * process recorded under `KEY_AGENT_PID` or an active `isAgentTunnel` record
+   * and clears `KEY_AGENT_URL` and `KEY_AGENT_PID` so `getActiveTunnelUrl()`
+   * cannot continue serving a stale URL (BOFF-25832).
+   */
+  async reapStaleAgentTunnel(): Promise<boolean> {
+    this.agentTunnelDisabled = true;
+    this.supervisor.stop();
+    this.reachabilityMonitor.clear();
+
+    const storedPid = await this.readAgentTunnelPid();
+    const storedUrl = await this.storage.get(STORAGE_NS, KEY_AGENT_URL);
+    let cleaned = Boolean(storedPid !== null || storedUrl);
+
+    if (storedPid !== null && isProcessAlive(storedPid)) {
+      this.log.warn(
+        `Reaping stale agent tunnel process (pid=${storedPid}) while AGENT_TUNNEL is disabled`,
+      );
+      await sdkGracefulKill(storedPid, KILL_GRACE_MS);
+    }
+
+    const tunnels = await this.loadTunnels();
+    let tunnelsChanged = false;
+    for (const tunnel of tunnels) {
+      if (!tunnel.metadata?.["isAgentTunnel"]) continue;
+      if (
+        tunnel.pid !== undefined &&
+        tunnel.pid !== storedPid &&
+        isProcessAlive(tunnel.pid)
+      ) {
+        this.log.warn(
+          `Reaping stale agent tunnel record ${tunnel.id} (pid=${tunnel.pid}) while AGENT_TUNNEL is disabled`,
+        );
+        await sdkGracefulKill(tunnel.pid, KILL_GRACE_MS);
+        cleaned = true;
+      }
+      if (
+        tunnel.status === "active" ||
+        tunnel.status === "starting" ||
+        tunnel.pid !== undefined
+      ) {
+        tunnel.status = "stopped";
+        tunnel.pid = undefined;
+        tunnel.updatedAt = new Date().toISOString();
+        tunnelsChanged = true;
+        cleaned = true;
+      }
+    }
+    if (tunnelsChanged) {
+      await this.saveTunnels(tunnels);
+    }
+
+    await this.clearAgentTunnelKeys();
+    return cleaned;
   }
 
   async list(): Promise<TunnelInfo[]> {
@@ -920,6 +1091,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     if (tunnelId === this.agentTunnelId) {
       this.agentTunnelDisabled = true;
       this.supervisor.stop();
+      this.reachabilityMonitor.clear();
       this.agentTunnelId = null;
       await this.storage.delete(STORAGE_NS, KEY_AGENT_URL);
       await this.storage.delete(STORAGE_NS, KEY_AGENT_PID);
@@ -939,6 +1111,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // manager) — supervising processes we no longer own would fight them.
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.reachabilityMonitor.clear();
     this.processes.clear();
   }
 
@@ -1022,6 +1195,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
         );
         await this.storage.set(STORAGE_NS, KEY_AGENT_URL, envBootstrapUrl);
         await this.storage.set(STORAGE_NS, KEY_AGENT_PID, String(pid));
+        const reachability = this.reachabilityMonitor.track(envBootstrapUrl);
         const adopted: TunnelInfo = {
           id: `agent-bootstrap-${pid}`,
           providerName: "cloudflare",
@@ -1032,7 +1206,12 @@ export class CloudflareTunnelProvider implements TunnelProvider {
           url: envBootstrapUrl,
           pid,
           createdAt: new Date().toISOString(),
-          metadata: { isAgentTunnel: true, name: "agent", adopted: true },
+          metadata: {
+            isAgentTunnel: true,
+            name: "agent",
+            adopted: true,
+            reachability: reachability.state,
+          },
         };
         delete process.env[`AGENT_TUNNEL_PID_${profileSuffix}`];
         delete process.env[`AGENT_TUNNEL_URL_${profileSuffix}`];
@@ -1050,12 +1229,19 @@ export class CloudflareTunnelProvider implements TunnelProvider {
         this.log.info(
           `Reusing existing agent tunnel (pid=${storedPid}) at ${storedUrl}`,
         );
+        const reachability = this.reachabilityMonitor.track(storedUrl);
         const tunnels = await this.loadTunnels();
         const existing = tunnels.find(
           (t) => t.pid === storedPid && t.metadata?.["isAgentTunnel"],
         );
         if (existing) {
-          return existing;
+          return {
+            ...existing,
+            metadata: {
+              ...existing.metadata,
+              reachability: reachability.state,
+            },
+          };
         }
         return {
           id: `agent-stored-${storedPid}`,
@@ -1067,7 +1253,12 @@ export class CloudflareTunnelProvider implements TunnelProvider {
           url: storedUrl,
           pid: storedPid,
           createdAt: new Date().toISOString(),
-          metadata: { isAgentTunnel: true, name: "agent", adopted: true },
+          metadata: {
+            isAgentTunnel: true,
+            name: "agent",
+            adopted: true,
+            reachability: reachability.state,
+          },
         };
       }
     }
@@ -1111,6 +1302,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
   standDownSupervision(): void {
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.reachabilityMonitor.clear();
   }
 
   /** Whether this instance is the one currently watching the agent tunnel. */
@@ -1127,6 +1319,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // anything so it can't race a restart against the shutdown.
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.reachabilityMonitor.clear();
 
     const tunnels = await this.loadTunnels();
 
@@ -1302,11 +1495,18 @@ export const createPlugin: VibePluginFactory = (
 
       telemetry.emit("tunnel.provider.ready", { provider: "cloudflare" });
 
-      // AGENT_TUNNEL=false: external process owns the tunnel.
-      if (process.env.AGENT_TUNNEL === "false") {
-        log.info(
-          "AGENT_TUNNEL=false — provider registered, tunnel managed externally",
-        );
+      const externalTunnelUrl = (process.env.AGENT_TUNNEL_URL ?? "").trim();
+      if (isAgentTunnelDisabled()) {
+        if (externalTunnelUrl) {
+          log.info(
+            "AGENT_TUNNEL is disabled — provider registered, using external AGENT_TUNNEL_URL",
+          );
+        } else {
+          log.info(
+            "AGENT_TUNNEL is disabled — skipping cloudflared startup and reaping any stale agent tunnel",
+          );
+          await provider.reapStaleAgentTunnel();
+        }
         return;
       }
 
@@ -1343,9 +1543,10 @@ export const createPlugin: VibePluginFactory = (
     onShutdown: async () => {
       if (!provider) return;
 
+      const externalTunnelUrl = (process.env.AGENT_TUNNEL_URL ?? "").trim();
       if (
-        process.env.AGENT_TUNNEL === "false" ||
-        process.env.AGENT_TUNNEL_DETACH === "true"
+        process.env.AGENT_TUNNEL_DETACH === "true" ||
+        Boolean(externalTunnelUrl)
       ) {
         provider.detachAll();
         provider = null;

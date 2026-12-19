@@ -11,6 +11,18 @@
 export type TunnelStatus =
   "starting" | "active" | "stopping" | "stopped" | "error";
 
+export type TunnelReachabilityState =
+  "propagating" | "reachable" | "unreachable";
+
+export interface TunnelReachabilityInfo {
+  state: TunnelReachabilityState;
+  url: string;
+  checkedAt: string;
+  firstSeenAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
 export type TunnelProtocol = "http" | "https" | "tcp" | "udp";
 
 export interface TunnelProviderCapabilities {
@@ -94,6 +106,7 @@ export interface TunnelProvider {
   detachCustomDomain(tunnelId: string, domain: string): Promise<void>;
   listSessions(tunnelId: string): Promise<TunnelSessionInfo[]>;
   getActiveTunnelUrl?(): Promise<string | null>;
+  getTunnelReachability?(): Promise<TunnelReachabilityInfo | null>;
 }
 
 /**
