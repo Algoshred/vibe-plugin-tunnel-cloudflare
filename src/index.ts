@@ -146,6 +146,68 @@ const URL_EXTRACT_TIMEOUT_MS = 30_000;
 /** Grace period (ms) between SIGTERM and SIGKILL during shutdown. */
 const KILL_GRACE_MS = 3_000;
 
+/** Extra poll window (ms) after gracefulKill to confirm process exit. */
+const KILL_CONFIRM_MS = 500;
+
+/** Poll interval (ms) while confirming process exit. */
+const KILL_CONFIRM_POLL_MS = 25;
+
+/** Interval (ms) for the background expired/stale tunnel enforcement sweep. */
+const DEFAULT_EXPIRY_SWEEP_INTERVAL_MS = 30_000;
+
+/** Maximum safe 32-bit signed setTimeout delay (ms). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Resolve an optional session expiry timestamp from either an explicit
+ * `expiresAt` ISO string (preferred — matches the control plane's exact clock)
+ * or a positive `ttlSeconds` duration. Throws if `expiresAt` is malformed so
+ * a broken expiry policy is never silently ignored (BOFF-25831).
+ */
+export function resolveSessionExpiry(
+  req: Pick<IssueSessionRequest, "expiresAt" | "ttlSeconds">,
+  nowMs: number = Date.now(),
+): string | undefined {
+  if (typeof req.expiresAt === "string" && req.expiresAt.trim().length > 0) {
+    const parsed = Date.parse(req.expiresAt);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`Invalid expiresAt timestamp: "${req.expiresAt}"`);
+    }
+    return new Date(parsed).toISOString();
+  }
+  if (
+    typeof req.ttlSeconds === "number" &&
+    Number.isFinite(req.ttlSeconds) &&
+    req.ttlSeconds > 0
+  ) {
+    return new Date(nowMs + req.ttlSeconds * 1000).toISOString();
+  }
+  return undefined;
+}
+
+/** Read a tunnel record's effective expiry timestamp (supports legacy metadata). */
+function resolveTunnelExpiresAt(info: TunnelInfo): string | undefined {
+  if (typeof info.expiresAt === "string" && info.expiresAt.trim().length > 0) {
+    return info.expiresAt;
+  }
+  const metaExpiry = info.metadata?.["expiresAt"];
+  if (typeof metaExpiry === "string" && metaExpiry.trim().length > 0) {
+    return metaExpiry;
+  }
+  return undefined;
+}
+
+/** Returns true when a tunnel carries a valid expiry timestamp at or before `nowMs`. */
+export function isTunnelExpired(
+  info: TunnelInfo,
+  nowMs: number = Date.now(),
+): boolean {
+  const raw = resolveTunnelExpiresAt(info);
+  if (!raw) return false;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -276,6 +338,22 @@ export function isUsableAgentTunnel(info: TunnelInfo): boolean {
 export interface CloudflareTunnelProviderOptions {
   /** Override reachability monitor deps (tests). */
   reachability?: TunnelReachabilityMonitorDeps;
+  /** Injectable clock for deterministic expiry tests. */
+  now?: () => number;
+  /** Interval for the background expiry/stale sweep. */
+  expirySweepIntervalMs?: number;
+  /** Override SIGTERM→SIGKILL grace period (ms). */
+  killGraceMs?: number;
+  /** Injectable process liveness check (tests). */
+  isAlive?: (pid: number) => boolean;
+  /** Injectable graceful kill helper (tests). */
+  killPid?: (pid: number, graceMs: number) => Promise<void>;
+}
+
+export interface ExpirySweepResult {
+  stopped: string[];
+  failed: string[];
+  reapedStale: string[];
 }
 
 export class CloudflareTunnelProvider implements TunnelProvider {
@@ -316,6 +394,19 @@ export class CloudflareTunnelProvider implements TunnelProvider {
    * its failure over the newer attempt's `active` row.
    */
   private readonly startEpoch = new Map<string, number>();
+  /** Per-tunnel expiry timers enforcing `expiresAt` locally (BOFF-25831). */
+  private readonly expiryTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  /** Background sweep that retries unconfirmed stops and catches missed expiries. */
+  private expirySweepTimer: ReturnType<typeof setInterval> | null = null;
+  private sweeping = false;
+  private readonly now: () => number;
+  private readonly expirySweepIntervalMs: number;
+  private readonly killGraceMs: number;
+  private readonly isAlive: (pid: number) => boolean;
+  private readonly killPid: (pid: number, graceMs: number) => Promise<void>;
 
   constructor(
     hostServices: HostServices,
@@ -326,6 +417,12 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // a single structural cast at the boundary.
     this.storage = hostServices.storage as unknown as AgentStorageProvider;
     this.log = new BoundLogger(hostServices.logger, PROVIDER_NAME);
+    this.now = options.now ?? (() => Date.now());
+    this.expirySweepIntervalMs =
+      options.expirySweepIntervalMs ?? DEFAULT_EXPIRY_SWEEP_INTERVAL_MS;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.isAlive = options.isAlive ?? isProcessAlive;
+    this.killPid = options.killPid ?? sdkGracefulKill;
     this.reachabilityMonitor = new TunnelReachabilityMonitor({
       log: {
         info: (message, meta) => this.log.info(message, meta),
@@ -339,7 +436,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     });
     this.supervisor = new AgentTunnelSupervisor({
       getAgentTunnelPid: () => this.readAgentTunnelPid(),
-      isAlive: (pid) => isProcessAlive(pid),
+      isAlive: (pid) => this.isAlive(pid),
       clearAgentTunnel: () => this.clearAgentTunnelKeys(),
       restartAgentTunnel: () => this.restartAgentTunnel(),
       isPaused: () => this.isSupervisionPaused(),
@@ -515,6 +612,237 @@ export class CloudflareTunnelProvider implements TunnelProvider {
   }
 
   // -----------------------------------------------------------------------
+  // Expiry & PID termination helpers (BOFF-25831)
+  // -----------------------------------------------------------------------
+
+  /** Start the background expiry/stale sweep timer. Idempotent. */
+  startExpirySweep(): void {
+    if (this.expirySweepTimer) return;
+    this.expirySweepTimer = setInterval(() => {
+      void this.enforceExpiredTunnels().catch(() => {
+        /* next sweep retries */
+      });
+    }, this.expirySweepIntervalMs);
+    this.expirySweepTimer.unref?.();
+  }
+
+  /** Stop the background expiry/stale sweep timer. Idempotent. */
+  stopExpirySweep(): void {
+    if (this.expirySweepTimer) {
+      clearInterval(this.expirySweepTimer);
+      this.expirySweepTimer = null;
+    }
+  }
+
+  private clearExpiryTimer(tunnelId: string): void {
+    const existing = this.expiryTimers.get(tunnelId);
+    if (existing) {
+      clearTimeout(existing);
+      this.expiryTimers.delete(tunnelId);
+    }
+  }
+
+  private clearAllExpiryTimers(): void {
+    for (const timer of this.expiryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.expiryTimers.clear();
+  }
+
+  private scheduleExpiry(tunnelId: string, expiresAt?: string): void {
+    this.clearExpiryTimer(tunnelId);
+    if (!expiresAt) return;
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+
+    const remaining = expiresMs - this.now();
+    if (remaining <= 0) {
+      // Already expired — trigger immediate non-blocking enforcement.
+      const timer = setTimeout(() => {
+        this.expiryTimers.delete(tunnelId);
+        void this.stopExpiredTunnel(tunnelId);
+      }, 0);
+      timer.unref?.();
+      this.expiryTimers.set(tunnelId, timer);
+      return;
+    }
+
+    const delay = Math.min(remaining, MAX_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      this.expiryTimers.delete(tunnelId);
+      if (this.now() < expiresMs) {
+        // Re-arm for windows longer than the 32-bit timer max.
+        this.scheduleExpiry(tunnelId, expiresAt);
+        return;
+      }
+      void this.stopExpiredTunnel(tunnelId);
+    }, delay);
+    timer.unref?.();
+    this.expiryTimers.set(tunnelId, timer);
+  }
+
+  private async stopExpiredTunnel(tunnelId: string): Promise<void> {
+    this.intentionalStops.add(tunnelId);
+    try {
+      await this.stopInternal(tunnelId, { reason: "expired" });
+      this.log.info(`Tunnel ${tunnelId} stopped automatically at expiry`);
+    } catch (err) {
+      this.log.warn(
+        `Expired tunnel ${tunnelId} failed to confirm stop — sweep will retry: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this.intentionalStops.delete(tunnelId);
+    }
+  }
+
+  /**
+   * Kill each unique alive PID and confirm it actually exited. `sdkGracefulKill`
+   * returns immediately after sending SIGKILL (and swallows EPERM), so checking
+   * liveness afterward ensures we never report a surviving process as stopped.
+   */
+  private async verifyAndKillPids(
+    candidatePids: Array<number | undefined>,
+    proc?: Subprocess,
+  ): Promise<number[]> {
+    const pids = [
+      ...new Set(
+        candidatePids.filter(
+          (pid): pid is number =>
+            typeof pid === "number" && Number.isFinite(pid) && pid > 0,
+        ),
+      ),
+    ];
+    const survivors: number[] = [];
+
+    for (const pid of pids) {
+      if (!this.isAlive(pid)) continue;
+      await this.killPid(pid, this.killGraceMs);
+
+      // Reap Bun Subprocess handles before polling liveness so zombies do not
+      // look alive on POSIX.
+      if (proc && proc.pid === pid) {
+        await Promise.race([
+          proc.exited.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, KILL_CONFIRM_MS);
+            t.unref?.();
+          }),
+        ]);
+      }
+
+      let waited = 0;
+      while (this.isAlive(pid) && waited < KILL_CONFIRM_MS) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, KILL_CONFIRM_POLL_MS);
+          t.unref?.();
+        });
+        waited += KILL_CONFIRM_POLL_MS;
+      }
+
+      if (this.isAlive(pid)) {
+        survivors.push(pid);
+      }
+    }
+
+    return survivors;
+  }
+
+  /**
+   * Enforce expiry timestamps and reconcile stale/stopping tunnel records
+   * (BOFF-25831). Safe to run on startup (after agent restart) and on a
+   * periodic interval. Never throws.
+   */
+  async enforceExpiredTunnels(): Promise<ExpirySweepResult> {
+    const result: ExpirySweepResult = {
+      stopped: [],
+      failed: [],
+      reapedStale: [],
+    };
+    if (this.sweeping) return result;
+    this.sweeping = true;
+    try {
+      const nowMs = this.now();
+      const tunnels = await this.loadTunnels();
+      const agentPidRaw = await this.storage.get(STORAGE_NS, KEY_AGENT_PID);
+
+      for (const tunnel of tunnels) {
+        const isLiveState =
+          tunnel.status === "active" ||
+          tunnel.status === "starting" ||
+          tunnel.status === "stopping";
+        if (!isLiveState) {
+          this.clearExpiryTimer(tunnel.id);
+          continue;
+        }
+
+        const expired = isTunnelExpired(tunnel, nowMs);
+        if (expired) {
+          this.intentionalStops.add(tunnel.id);
+          try {
+            await this.stopInternal(tunnel.id, { reason: "expired" });
+            result.stopped.push(tunnel.id);
+          } catch (err) {
+            result.failed.push(tunnel.id);
+            this.log.warn(
+              `Expiry sweep could not confirm stop for ${tunnel.id}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          } finally {
+            this.intentionalStops.delete(tunnel.id);
+          }
+          continue;
+        }
+
+        // Reconcile dead PIDs for active/stopping records without live handles.
+        const proc = this.processes.get(tunnel.id);
+        const procAlive = proc ? this.isAlive(proc.pid) : false;
+        const pidAlive =
+          typeof tunnel.pid === "number" && tunnel.pid > 0
+            ? this.isAlive(tunnel.pid)
+            : false;
+
+        if (
+          (tunnel.status === "active" || tunnel.status === "stopping") &&
+          !procAlive &&
+          !pidAlive
+        ) {
+          const previousPid = tunnel.pid;
+          const isAgent =
+            tunnel.id === this.agentTunnelId ||
+            Boolean(tunnel.metadata?.["isAgentTunnel"]) ||
+            (agentPidRaw !== null &&
+              previousPid !== undefined &&
+              String(previousPid) === agentPidRaw);
+          this.processes.delete(tunnel.id);
+          this.clearExpiryTimer(tunnel.id);
+          tunnel.status = "stopped";
+          tunnel.pid = undefined;
+          tunnel.updatedAt = new Date(nowMs).toISOString();
+          await this.upsertTunnel(tunnel);
+          if (isAgent) {
+            await this.clearAgentTunnelKeys();
+          }
+          result.reapedStale.push(tunnel.id);
+          continue;
+        }
+
+        const expiresAt = resolveTunnelExpiresAt(tunnel);
+        if (expiresAt && !this.expiryTimers.has(tunnel.id)) {
+          this.scheduleExpiry(tunnel.id, expiresAt);
+        }
+      }
+
+      return result;
+    } catch (err) {
+      this.log.warn(
+        `Expiry sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return result;
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  // -----------------------------------------------------------------------
   // Storage helpers
   // -----------------------------------------------------------------------
 
@@ -589,7 +917,9 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     const sessionId = crypto.randomUUID();
     const localHost = req.localHost ?? "127.0.0.1";
     const protocol: TunnelProtocol = req.protocol;
-    const now = new Date().toISOString();
+    const nowMs = this.now();
+    const now = new Date(nowMs).toISOString();
+    const expiresAt = resolveSessionExpiry(req, nowMs);
 
     const info: TunnelInfo = {
       id: tunnelId,
@@ -600,6 +930,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       localHost,
       url: "",
       sessionId,
+      expiresAt,
       createdAt: now,
       metadata: {
         ...(req.metadata ?? {}),
@@ -612,9 +943,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       sessionId,
       tunnelId,
       provider: PROVIDER_NAME,
-      expiresAt: req.ttlSeconds
-        ? new Date(Date.now() + req.ttlSeconds * 1000).toISOString()
-        : undefined,
+      expiresAt,
       credentials: {
         localUrl: info.metadata!["localUrl"],
       },
@@ -640,8 +969,34 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       throw new Error(`Tunnel ${tunnelId} not found (issueSession first)`);
     }
 
+    const expiresAt = resolveTunnelExpiresAt(info);
+    if (isTunnelExpired(info, this.now())) {
+      this.intentionalStops.add(tunnelId);
+      try {
+        await this.stopInternal(tunnelId, { reason: "expired" });
+      } finally {
+        this.intentionalStops.delete(tunnelId);
+      }
+      throw new Error(`Tunnel ${tunnelId} expired at ${expiresAt}`);
+    }
+
     if (this.processes.has(tunnelId)) {
       return info;
+    }
+
+    // Reap any stale PID left over from a prior run before spawning a new one.
+    if (info.pid && this.isAlive(info.pid)) {
+      this.intentionalStops.add(tunnelId);
+      try {
+        const survivors = await this.verifyAndKillPids([info.pid]);
+        if (survivors.length > 0) {
+          throw new Error(
+            `Cannot restart tunnel ${tunnelId}: prior process(es) still alive: ${survivors.join(", ")}`,
+          );
+        }
+      } finally {
+        this.intentionalStops.delete(tunnelId);
+      }
     }
 
     const localUrl =
@@ -735,11 +1090,15 @@ export class CloudflareTunnelProvider implements TunnelProvider {
         managedHostname: new URL(url).host,
         status: "active",
         pid: proc.pid,
-        updatedAt: new Date().toISOString(),
+        expiresAt,
+        updatedAt: new Date(this.now()).toISOString(),
       };
       await this.upsertTunnel(activeInfo);
       if (isAgentTunnel || tunnelId === this.agentTunnelId) {
         this.reachabilityMonitor.track(url);
+      }
+      if (expiresAt) {
+        this.scheduleExpiry(tunnelId, expiresAt);
       }
       this.log.info(`Tunnel ${tunnelId} active at ${url} (PID ${proc.pid})`);
       return activeInfo;
@@ -752,8 +1111,8 @@ export class CloudflareTunnelProvider implements TunnelProvider {
       if (this.processes.get(tunnelId) === proc) {
         this.processes.delete(tunnelId);
       }
-      if (isProcessAlive(proc.pid)) {
-        await sdkGracefulKill(proc.pid, KILL_GRACE_MS);
+      if (this.isAlive(proc.pid)) {
+        await this.verifyAndKillPids([proc.pid], proc);
       }
       if (!isCurrentAttempt()) throw err;
       // Quick-tunnel rate-limited by trycloudflare.com (429 / error 1015).
@@ -906,41 +1265,85 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     }
   }
 
-  private async stopInternal(tunnelId: string): Promise<void> {
+  private async stopInternal(
+    tunnelId: string,
+    opts: { reason?: string } = {},
+  ): Promise<void> {
+    this.clearExpiryTimer(tunnelId);
     const tunnels = await this.loadTunnels();
     const tunnel = tunnels.find((t) => t.id === tunnelId);
+    // Capture PID before clearing it on the record (fixes BOFF-25831 where
+    // KEY_AGENT_PID was never deleted because tunnel.pid was already undefined).
+    const previousPid = tunnel?.pid;
+    const agentPidRaw = await this.storage.get(STORAGE_NS, KEY_AGENT_PID);
+    const agentPid =
+      agentPidRaw !== null ? parseInt(agentPidRaw, 10) : undefined;
+    const isAgent =
+      tunnelId === this.agentTunnelId ||
+      Boolean(tunnel?.metadata?.["isAgentTunnel"]) ||
+      (agentPid !== undefined &&
+        Number.isFinite(agentPid) &&
+        previousPid !== undefined &&
+        previousPid === agentPid);
 
-    // Update status to "stopping".
+    // Update status to "stopping" before sending signals.
     if (tunnel) {
       tunnel.status = "stopping";
-      tunnel.updatedAt = new Date().toISOString();
+      tunnel.updatedAt = new Date(this.now()).toISOString();
       await this.upsertTunnel(tunnel);
     }
 
-    // Kill the in-memory process if we still have a handle.
+    // Kill ALL candidate PIDs (in-memory handle AND persisted PID, plus
+    // agent PID when stopping the agent tunnel) and confirm exit.
     const proc = this.processes.get(tunnelId);
-    if (proc) {
-      await sdkGracefulKill(proc.pid, KILL_GRACE_MS);
-      this.processes.delete(tunnelId);
-    } else if (tunnel?.pid && isProcessAlive(tunnel.pid)) {
-      // Fallback: we lost the ChildProcess handle but the PID is still alive
-      // (e.g. after an agent restart). Kill directly by PID.
-      await sdkGracefulKill(tunnel.pid, KILL_GRACE_MS);
+    const candidatePids: Array<number | undefined> = [
+      proc?.pid,
+      previousPid,
+      isAgent ? agentPid : undefined,
+    ];
+    const survivors = await this.verifyAndKillPids(candidatePids, proc);
+
+    if (survivors.length > 0) {
+      if (!proc || !survivors.includes(proc.pid)) {
+        this.processes.delete(tunnelId);
+      }
+      if (tunnel) {
+        tunnel.status = "stopping";
+        tunnel.pid = survivors[0];
+        tunnel.updatedAt = new Date(this.now()).toISOString();
+        tunnel.metadata = {
+          ...tunnel.metadata,
+          stopError: `Process(es) still alive after kill attempt: ${survivors.join(", ")}`,
+        };
+        await this.upsertTunnel(tunnel);
+      }
+      const message = `Failed to stop tunnel ${tunnelId}: process(es) still alive: ${survivors.join(", ")}`;
+      this.log.warn(message);
+      throw new Error(message);
     }
 
-    // Mark as stopped in storage.
+    this.processes.delete(tunnelId);
+
+    // Mark as stopped in storage only after every process is confirmed dead.
     if (tunnel) {
       tunnel.status = "stopped";
       tunnel.pid = undefined;
-      tunnel.updatedAt = new Date().toISOString();
+      tunnel.updatedAt = new Date(this.now()).toISOString();
+      const nextMeta: Record<string, unknown> = { ...tunnel.metadata };
+      delete nextMeta["stopError"];
+      if (opts.reason === "expired") {
+        nextMeta["expired"] = true;
+        nextMeta["stopReason"] = "expired";
+      } else if (opts.reason) {
+        nextMeta["stopReason"] = opts.reason;
+      }
+      tunnel.metadata = nextMeta;
       await this.upsertTunnel(tunnel);
     }
 
     // If this was the agent tunnel, clear the agent-specific keys.
-    const agentPidRaw = await this.storage.get(STORAGE_NS, KEY_AGENT_PID);
-    if (agentPidRaw && tunnel?.pid && String(tunnel.pid) === agentPidRaw) {
-      await this.storage.delete(STORAGE_NS, KEY_AGENT_URL);
-      await this.storage.delete(STORAGE_NS, KEY_AGENT_PID);
+    if (isAgent) {
+      await this.clearAgentTunnelKeys();
     }
 
     this.log.info(`Tunnel ${tunnelId} stopped`);
@@ -951,13 +1354,46 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     const tunnel = tunnels.find((t) => t.id === tunnelId) ?? null;
     if (!tunnel) return null;
 
-    // Verify the process is actually alive if the status says "active".
-    if (tunnel.status === "active" && tunnel.pid) {
-      if (!isProcessAlive(tunnel.pid)) {
+    if (
+      (tunnel.status === "active" ||
+        tunnel.status === "starting" ||
+        tunnel.status === "stopping") &&
+      isTunnelExpired(tunnel, this.now())
+    ) {
+      await this.stopExpiredTunnel(tunnelId);
+      const refreshed = await this.loadTunnels();
+      return refreshed.find((t) => t.id === tunnelId) ?? null;
+    }
+
+    // Verify the process is actually alive if the status says "active" or "stopping".
+    if (tunnel.status === "active" || tunnel.status === "stopping") {
+      const proc = this.processes.get(tunnelId);
+      const procAlive = proc ? this.isAlive(proc.pid) : false;
+      const pidAlive =
+        typeof tunnel.pid === "number" && tunnel.pid > 0
+          ? this.isAlive(tunnel.pid)
+          : false;
+      const shouldReap =
+        (tunnel.status === "active" && Boolean(tunnel.pid) && !pidAlive) ||
+        (tunnel.status === "stopping" && !procAlive && !pidAlive);
+      if (shouldReap) {
+        const previousPid = tunnel.pid;
+        const agentPidRaw = await this.storage.get(STORAGE_NS, KEY_AGENT_PID);
+        const isAgent =
+          tunnel.id === this.agentTunnelId ||
+          Boolean(tunnel.metadata?.["isAgentTunnel"]) ||
+          (agentPidRaw !== null &&
+            previousPid !== undefined &&
+            String(previousPid) === agentPidRaw);
         tunnel.status = "stopped";
-        tunnel.updatedAt = new Date().toISOString();
+        tunnel.pid = undefined;
+        tunnel.updatedAt = new Date(this.now()).toISOString();
         await this.upsertTunnel(tunnel);
         this.processes.delete(tunnelId);
+        this.clearExpiryTimer(tunnelId);
+        if (isAgent) {
+          await this.clearAgentTunnelKeys();
+        }
       }
     }
 
@@ -980,7 +1416,7 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // no recorded PID is left alone: that's the externally-managed tunnel
     // case, where liveness is not ours to judge.
     const pid = await this.readAgentTunnelPid();
-    if (pid !== null && !isProcessAlive(pid)) return null;
+    if (pid !== null && !this.isAlive(pid)) return null;
 
     return url;
   }
@@ -1021,43 +1457,66 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     const storedPid = await this.readAgentTunnelPid();
     const storedUrl = await this.storage.get(STORAGE_NS, KEY_AGENT_URL);
     let cleaned = Boolean(storedPid !== null || storedUrl);
+    const survivors = new Set<number>();
 
-    if (storedPid !== null && isProcessAlive(storedPid)) {
+    if (storedPid !== null && this.isAlive(storedPid)) {
       this.log.warn(
         `Reaping stale agent tunnel process (pid=${storedPid}) while AGENT_TUNNEL is disabled`,
       );
-      await sdkGracefulKill(storedPid, KILL_GRACE_MS);
+      for (const s of await this.verifyAndKillPids([storedPid])) {
+        survivors.add(s);
+      }
     }
 
     const tunnels = await this.loadTunnels();
     let tunnelsChanged = false;
     for (const tunnel of tunnels) {
       if (!tunnel.metadata?.["isAgentTunnel"]) continue;
+      let tunnelSurvivor: number | undefined;
       if (
         tunnel.pid !== undefined &&
         tunnel.pid !== storedPid &&
-        isProcessAlive(tunnel.pid)
+        this.isAlive(tunnel.pid)
       ) {
         this.log.warn(
           `Reaping stale agent tunnel record ${tunnel.id} (pid=${tunnel.pid}) while AGENT_TUNNEL is disabled`,
         );
-        await sdkGracefulKill(tunnel.pid, KILL_GRACE_MS);
+        const remaining = await this.verifyAndKillPids([tunnel.pid]);
+        if (remaining.length > 0) {
+          tunnelSurvivor = remaining[0];
+          survivors.add(remaining[0]!);
+        }
         cleaned = true;
+      } else if (tunnel.pid !== undefined && survivors.has(tunnel.pid)) {
+        tunnelSurvivor = tunnel.pid;
       }
-      if (
+      if (tunnelSurvivor !== undefined) {
+        tunnel.status = "stopping";
+        tunnel.pid = tunnelSurvivor;
+        tunnel.updatedAt = new Date(this.now()).toISOString();
+        tunnelsChanged = true;
+      } else if (
         tunnel.status === "active" ||
         tunnel.status === "starting" ||
+        tunnel.status === "stopping" ||
         tunnel.pid !== undefined
       ) {
         tunnel.status = "stopped";
         tunnel.pid = undefined;
-        tunnel.updatedAt = new Date().toISOString();
+        tunnel.updatedAt = new Date(this.now()).toISOString();
         tunnelsChanged = true;
         cleaned = true;
       }
     }
     if (tunnelsChanged) {
       await this.saveTunnels(tunnels);
+    }
+
+    if (survivors.size > 0) {
+      this.log.warn(
+        `Failed to reap stale agent tunnel PID(s): ${[...survivors].join(", ")}`,
+      );
+      return false;
     }
 
     await this.clearAgentTunnelKeys();
@@ -1077,10 +1536,14 @@ export class CloudflareTunnelProvider implements TunnelProvider {
 
     if (
       tunnel &&
-      (tunnel.status === "active" || tunnel.status === "starting")
+      (tunnel.status === "active" ||
+        tunnel.status === "starting" ||
+        tunnel.status === "stopping" ||
+        (tunnel.pid !== undefined && this.isAlive(tunnel.pid)))
     ) {
       await this.stop(tunnelId);
     }
+    this.clearExpiryTimer(tunnelId);
 
     // Remove the tunnel record and its independent session entry (idempotent).
     await this.removeTunnelRecord(tunnelId);
@@ -1111,6 +1574,8 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // manager) — supervising processes we no longer own would fight them.
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.stopExpirySweep();
+    this.clearAllExpiryTimers();
     this.reachabilityMonitor.clear();
     this.processes.clear();
   }
@@ -1302,6 +1767,8 @@ export class CloudflareTunnelProvider implements TunnelProvider {
   standDownSupervision(): void {
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.stopExpirySweep();
+    this.clearAllExpiryTimers();
     this.reachabilityMonitor.clear();
   }
 
@@ -1319,20 +1786,28 @@ export class CloudflareTunnelProvider implements TunnelProvider {
     // anything so it can't race a restart against the shutdown.
     this.shuttingDown = true;
     this.supervisor.stop();
+    this.stopExpirySweep();
+    this.clearAllExpiryTimers();
     this.reachabilityMonitor.clear();
 
     const tunnels = await this.loadTunnels();
 
     await Promise.allSettled(
       tunnels
-        .filter((t) => t.status === "active" || t.status === "starting")
+        .filter(
+          (t) =>
+            t.status === "active" ||
+            t.status === "starting" ||
+            t.status === "stopping" ||
+            (t.pid !== undefined && this.isAlive(t.pid)),
+        )
         .map((t) => this.stop(t.id)),
     );
 
     for (const [id, proc] of this.processes) {
-      if (isProcessAlive(proc.pid)) {
+      if (this.isAlive(proc.pid)) {
         this.log.warn(`Killing orphaned process ${proc.pid} (tunnel ${id})`);
-        await sdkGracefulKill(proc.pid, KILL_GRACE_MS);
+        await this.verifyAndKillPids([proc.pid], proc);
       }
     }
     this.processes.clear();
@@ -1492,6 +1967,11 @@ export const createPlugin: VibePluginFactory = (
 
       const providers = new ProviderRegistry(hostServices);
       providers.registerProvider("tunnel", PROVIDER_NAME, provider);
+
+      // Reconcile expired or stale session tunnels left from a prior run and
+      // arm periodic local expiry enforcement (BOFF-25831).
+      await provider.enforceExpiredTunnels();
+      provider.startExpirySweep();
 
       telemetry.emit("tunnel.provider.ready", { provider: "cloudflare" });
 
