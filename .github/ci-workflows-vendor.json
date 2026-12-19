@@ -1,23 +1,23 @@
 {
   "source": "algoshred/ci-workflows",
-  "sha": "9542b2515859242d43dcadd93ba8678e6d0aef0b",
-  "version": "v2026.1203.2",
+  "sha": "a6d07496ec6f7d6334b08fa32070b043f99f50bb",
+  "version": "",
   "files": {
-    ".github/actions/ci-workflows/common/gitleaks-scan/action.yml": "4e2ff39c382e410fe0d48bc70fcefbe170a10dac686b6e77f4852df0578fe156",
+    ".github/actions/ci-workflows/common/gitleaks-scan/action.yml": "48097a099899e526dcff77f47ba5f729b491a2e4be25c475c248ea12438bd3eb",
     ".github/actions/ci-workflows/common/gitleaks-scan/scan.sh": "1671a0370d4da60d48a528f81b9dd28002234a034b92504848a6d75fe29fd36c",
-    ".github/actions/ci-workflows/common/publish-junit/action.yml": "10c27a4a4ee45e8a34c1df033f779b4eefeb25e3856af58803fb12c6fb4186d9",
-    ".github/actions/ci-workflows/common/restore-sanity-cache/action.yml": "235cc39e9167bda7522f571e70548a4b7381a497097821a949d427cb745946c7",
-    ".github/actions/ci-workflows/common/setup-bun-install/action.yml": "12a55fb77573a7be88fca7297eebf7f9c5137ae6c0a61c105c914c113394e10d",
+    ".github/actions/ci-workflows/common/publish-junit/action.yml": "bd649d4ed08b2e6e77ebd8a654fedfb2e4c160066e27d50c162971cb27b549d2",
+    ".github/actions/ci-workflows/common/restore-sanity-cache/action.yml": "2aa51742c5eed869bbd7bb5a5940463b7aaae542a3b8a38b4d6390c9be1fdeb4",
+    ".github/actions/ci-workflows/common/setup-bun-install/action.yml": "de003d3df10481b84750062264a1c276215bf79bef152b2a1893b292ef193c8e",
     ".github/actions/ci-workflows/common/setup-bun-install/lockfile-guard.sh": "e9fd10162dba16a3948859fbec3736ccf898f0c34fc909b0c89e83b10c1d37bb",
-    ".github/actions/ci-workflows/common/setup-trivy/action.yml": "c64d564d37b8a1b0f24be6588571adb001baa62965fafce7d00edce227a8ece3",
+    ".github/actions/ci-workflows/common/setup-trivy/action.yml": "e7c06a364d65ef5d3d68d280886ad669fb1af9fe6adc60ecafe72fd42fb0fa9f",
     ".github/actions/ci-workflows/common/setup-trivy/install.sh": "59acb09de74fa09ddab685158777ff2d941fd18eed8edaec21b08037d2cb527e",
-    ".github/actions/ci-workflows/node-lib/sign-plugin/action.yml": "7ed2df6dd69efe4de801a36a8767fb48edec4aa1ee9e8f2de56c9caff0ec1cc3",
+    ".github/actions/ci-workflows/node-lib/sign-plugin/action.yml": "2e883ea7273d15b20b392284d635fd2adb77277a7f78796ce8957aa05743037d",
     ".github/actions/ci-workflows/node-lib/sign-plugin/sign.ts": "8c4668c5356f316aa18a5f4f787e927951de1a7dcf7ae903836e08066d475b68",
-    ".github/workflows/ci-workflows--common-release-finalize.yml": "26a4c44ede7b4af2aff6acba478f9da54972f3ec0044551d1871253668c4a49f",
-    ".github/workflows/ci-workflows--common-security-scan.yml": "b50d8129f1841f94b37df80535c4a93b13519034fe15167b09d5f2e3eb0d64a2",
-    ".github/workflows/ci-workflows--node-lib-release.yml": "51bd22ccac1746da013049b1a2c1d8b8ae56eceda03810cec12714e258d41a1e",
-    ".github/workflows/ci-workflows--plugin-pr-check.yml": "4396c320951b9900f5e15c0428c785094eb37f417b26e09f6f0b8bc36732276b",
-    ".github/workflows/pr-check.yml": "8fcbf1c9f4404634624e4a6076544c6ba7546a2b6f97d1b0fa0287259a4cd4ca",
-    ".github/workflows/release.yml": "c87ad653e27c5b03e8b353fcd4f6b522257772a7fb67b01d19d4e391e1556b29"
+    ".github/workflows/ci-workflows--common-release-finalize.yml": "04cd0fa83c29717c158afc5645980f458cf7515381f60842aef838d006eeb375",
+    ".github/workflows/ci-workflows--common-security-scan.yml": "0a445a4ca1a6e85ebae735db1634c348c231bb1e91525b0d94441d9575b78026",
+    ".github/workflows/ci-workflows--node-lib-release.yml": "43fa255b22e1baa751cab702a4a6026a933f207efa733ea76f245212d8f846e5",
+    ".github/workflows/ci-workflows--plugin-pr-check.yml": "7e38eb22c5a1a28dd71496fc21bc1c5bac6de208da061d07b500e731e21b68c3",
+    ".github/workflows/pr-check.yml": "9cc016d1f094adeb9801178fac05f077522145c3b9eac18fa7f784e077a07608",
+    ".github/workflows/release.yml": "51e0d851b7dbf2c61320d829de88d0983e31bc8e06173827b028b9a5a1f66acc"
   }
 }
